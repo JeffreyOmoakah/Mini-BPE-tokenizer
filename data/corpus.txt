@@ -1,0 +1,120 @@
+The tokenizer is the first thing a language model sees and the last thing it
+does. Every character of text a model is trained on has to pass through it, and
+every token of output has to come back out through it, so the tokenizer decides
+what the model can see, what it can say, and how much a prompt costs.
+
+A byte pair encoding tokenizer learns its vocabulary from the text itself. It
+starts with nothing but raw bytes, then repeatedly finds the most common pair of
+adjacent symbols and replaces that pair with a new symbol. Each replacement is a
+merge. After a few thousand merges the vocabulary contains the pieces of text
+that pay for themselves in frequency: common words, common word fragments,
+common punctuation, common whitespace patterns such as a leading space.
+
+The merge rule is simple enough to explain in one sentence. Scan the training
+corpus, count every adjacent pair of symbols, merge the pair with the highest
+count, record the new symbol, and repeat until the vocabulary is as large as you
+want it. The order of the merges is the model. A tokenizer trained today on the
+same corpus with the same vocabulary size produces exactly the same merges, in
+exactly the same order, which makes the whole process reproducible.
+
+Pre-tokenisation matters as much as the merges. Before learning anything, the
+training text is split into pieces using a small regular expression: runs of
+letters, runs of digits, runs of punctuation, and runs of whitespace. Merges are
+only allowed inside a piece, so the tokenizer never learns a symbol that spans a
+word boundary. Without this step the merge table fills up with the joins between
+words, and the vocabulary becomes far less useful for text the model has not
+seen.
+
+Working at the byte level keeps the design honest. The base vocabulary is the
+256 possible byte values, so any string in any language encodes without a
+special unknown token. An emoji, a Chinese character and a stray accent all cost
+more tokens than an ASCII letter, but none of them fail. When a byte-level
+sequence is decoded, the bytes are joined first and the string is decoded as
+UTF-8 afterwards, so a character split across two tokens still comes back
+exactly as it went in.
+
+The encode step is where a tokenizer spends its time during inference. Text is
+split into pieces with the same regular expression used during training, and
+each piece has its merges applied in rank order: the earliest learned merge that
+still applies somewhere in the piece is applied first, then the scan repeats.
+Because pieces are short, a naive scan over the piece is fast in practice, and
+caching the result for repeated pieces, such as the leading space followed by a
+common word, removes most of the remaining cost.
+
+Decoding is much cheaper than encoding. Token identifiers are looked up in a
+table to recover their bytes, the bytes are concatenated, and the result is
+decoded as UTF-8. There is no search and no ambiguity, which is why a decoder
+can run on the critical path of a chat application without a second thought.
+
+Vocabulary size is a trade-off. A small vocabulary makes every token cheaper to
+store and makes rare text less surprising, but it makes sequences longer, and
+attention pays for length. A large vocabulary shortens sequences and speeds up
+generation, but many tokens are then seen rarely during training, and the
+embedding matrix grows. Anywhere between a few thousand and a few hundred
+thousand merges can be a reasonable choice, depending on how much text the model
+will see and which languages it must support.
+
+Comparing a toy tokenizer with a production one is instructive. A production
+tokenizer such as cl100k_base was trained on a very large and carefully balanced
+multilingual corpus with a vocabulary of around one hundred thousand entries, so
+it compresses English prose into fewer tokens than a small model trained on a
+book can. That gap is not a bug in either implementation; it is a difference in
+training data and vocabulary budget. What can be compared fairly is the shape of
+the behaviour: bytes per token, tokens per character, and the guarantee that
+decoding returns the original text.
+
+Special tokens deserve their own mention. A marker such as an end of text token
+must survive tokenisation as one indivisible symbol, otherwise the model cannot
+learn where one document stops and the next begins. A tokenizer therefore
+reserves identifiers above the learned vocabulary, and the encoder only emits
+them when the caller explicitly allows it. Treating every angle bracket sequence
+as special by default is how prompt injection through text smuggling starts.
+
+Reproducibility and honesty are cheap and worth the effort. A model saved as
+plain JSON with a format tag, the merge list, the special tokens and the
+pre-tokenisation pattern can be read by a human, diffed in a pull request and
+checked into a repository without risk. A model saved as a pickle cannot. The
+same reasoning applies to tests: a test that trains a tiny tokenizer on a tiny
+corpus, checks the round trip, checks a few known merges and checks that a saved
+model loads back unchanged will catch nearly every mistake that matters.
+
+Small projects like this one exist to make the ideas legible. The code is short
+enough to read in one sitting, the data structures are ordinary dictionaries,
+and the whole pipeline from corpus to identifiers to decoded text fits in a few
+hundred lines. Reading it once makes the behaviour of every large tokenizer much
+easier to reason about, including the ones that ship inside production systems.
+
+Text also contains numbers, dates, prices and identifiers. A tokenizer trained on
+prose learns to keep the word two together but will happily split 1999 and 2026
+into awkward chunks, which is one reason later tokenizers added dedicated digit
+handling. Our regex gives digits their own piece, so a number like 4096 merges
+into a small number of tokens rather than one token per digit, and a long
+identifier still costs what it costs.
+
+Whitespace is the quiet workhorse. In English the token that begins a word is
+almost always the space plus the first letters, because that is what the corpus
+shows most often. Newlines are separate symbols, and indentation in source code
+becomes its own short tokens, which is why code and prose compress differently
+even under the same vocabulary and the same merge budget.
+
+The tokenizer also shapes what the model can never produce cleanly. If a greedy
+pair merge happens to make a subword that no longer aligns with morpheme
+boundaries, the model will still learn to use it, and the resulting text can
+look strange when a prompt pushes the model into an unusual region of the
+vocabulary. Every tokenizer is a lossy compresser of structure but a lossless
+compresser of bytes, and that sentence explains most of the surprises.
+
+Benchmarks are part of the story too. A tokenizer that takes a minute to train
+on a small file is easy to reason about, but a production corpus needs an
+implementation that counts pairs incrementally instead of rescanning the whole
+corpus after every merge. The naive version is the right starting point because
+it is obviously correct, and because correctness is much easier to keep when the
+optimisation is added later, behind a test that compares counts against the
+simple version.
+
+Finally, a word on decoding invalid input. Neural models sometimes emit
+identifiers that were never produced by the encoder, or truncate a sequence in
+the middle of a multi-byte character. A decoder must decide what to do, and the
+honest options are to raise, to replace the bad bytes, or to return the raw
+bytes and let the caller decide. Returning raw bytes is the most useful default
+for tooling, because it never destroys information silently.

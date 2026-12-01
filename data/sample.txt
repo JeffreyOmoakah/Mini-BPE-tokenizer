@@ -1,0 +1,10 @@
+The tokenizer compresses text, and everything downstream inherits its mistakes.
+
+def train(corpus: str, vocab_size: int = 512) -> Tokenizer:
+    return Tokenizer(learn_merges(corpus, vocab_size))
+
+She opened the café on Rue de la Paix, ordered a résumé review, and paid €4.50.
+
+The release shipped 1,284,096 tokens per second on a laptop, up 37.5% from v0.1.
+
+In 1999 the team wrote 4096 lines of code; in 2026 they wrote four.
